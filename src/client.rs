@@ -77,6 +77,65 @@ impl SqliteClient {
         })
     }
 
+    /// Reads the device identifier currently recorded in the `client_state`
+    /// table, or `None` when the client has not been initialized yet or the
+    /// table does not exist.
+    pub async fn current_device_id(path: impl AsRef<Path>) -> Result<Option<String>> {
+        let path: PathBuf = path.as_ref().to_owned();
+        tokio::task::spawn_blocking(move || -> Result<Option<String>> {
+            let connection = Connection::open(path)?;
+            let device_id = match connection.query_row(
+                "SELECT device_id FROM client_state WHERE singleton = 1",
+                [],
+                |row| row.get::<_, String>(0),
+            ) {
+                Ok(id) => Some(id),
+                Err(rusqlite::Error::SqliteFailure(error, _))
+                    if error.code == rusqlite::ErrorCode::Unknown =>
+                {
+                    None
+                }
+                Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                Err(other) => return Err(SyncError::Sqlite(other)),
+            };
+            Ok(device_id)
+        })
+        .await
+        .map_err(|error| SyncError::BlockingTask(error.to_string()))?
+    }
+
+    /// Overwrites the device identifier recorded in the `client_state` table.
+    /// Used to reconcile a database that belongs to a previous device identity
+    /// (e.g. recovered from a backup or a copied file). No-op when the
+    /// `client_state` table does not exist yet.
+    pub async fn set_device_id(path: impl AsRef<Path>, device_id: impl Into<String>) -> Result<()> {
+        let path: PathBuf = path.as_ref().to_owned();
+        let device_id = device_id.into();
+        validate_identifier("device_id", &device_id)?;
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let mut connection = Connection::open(path)?;
+            connection.execute_batch(
+                "PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;",
+            )?;
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let changed = tx.execute(
+                "UPDATE client_state SET device_id = ?1 WHERE singleton = 1",
+                [&device_id],
+            )?;
+            if changed == 0 {
+                tx.execute(
+                    "INSERT INTO client_state(singleton, device_id, lamport_clock, applying_remote)
+                     VALUES (1, ?1, 0, 0)",
+                    [&device_id],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+        .map_err(|error| SyncError::BlockingTask(error.to_string()))?
+    }
+
     /// The contract this client synchronizes.
     #[must_use]
     pub fn table(&self) -> &TableDef {
@@ -460,6 +519,22 @@ impl SqliteClient {
                 [crdt_table],
             )?;
             Ok(())
+        })
+        .await
+    }
+
+    /// Reports whether the store table holds zero rows. Materialized rows are
+    /// never physically removed (deletes flip the liveness flag), so an empty
+    /// table means the store was never seeded and is eligible for backfill.
+    pub async fn is_empty(&self) -> Result<bool> {
+        let table = self.table.name().to_string();
+        self.run(move |connection| {
+            let count: i64 = connection.query_row(
+                &format!("SELECT COUNT(*) FROM {table}"),
+                [],
+                |row| row.get(0),
+            )?;
+            Ok(count == 0)
         })
         .await
     }
